@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
+import type { TopicRule } from "./TopicRule.ts";
 
 /**
  * The JSON message delivered to the handler. This is exactly the payload
@@ -28,6 +29,19 @@ export interface TopicRuleEventSourceProps {
    * @default "2016-03-23"
    */
   awsIotSqlVersion?: string;
+
+  /** Bind to an existing {@link TopicRule} instead of creating one. */
+  existingRule?: TopicRule;
+
+  /** Filter messages handled by this listener when multiple rules share one Lambda. */
+  match?: (event: IoTMessage) => boolean;
+
+  /**
+   * Omit the injected `__alchemy_iot_rule` column so non-object JSON arrays,
+   * CBOR, or binary payloads pass through unchanged.
+   * @default false
+   */
+  rawPayload?: boolean;
 }
 
 type MessagesHandler<Req> = (stream: Stream.Stream<IoTMessage>) => Effect.Effect<void, never, Req>;

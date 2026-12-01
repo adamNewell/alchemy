@@ -16,9 +16,16 @@ import { readIotTags, syncIotTags } from "./internal.ts";
  * `iot:Receive`) to topic / client ARNs.
  */
 export interface IoTPolicyStatement {
+  Sid?: string;
   Effect: "Allow" | "Deny";
-  Action: string | string[];
-  Resource: string | string[];
+  Action?: string | string[];
+  NotAction?: string | string[];
+  Resource?: string | string[];
+  NotResource?: string | string[];
+  Condition?: Record<
+    string,
+    Record<string, string | number | boolean | Array<string | number | boolean>>
+  >;
 }
 
 export interface IoTPolicyDocument {

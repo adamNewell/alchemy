@@ -61,6 +61,15 @@ export interface TopicRuleProps {
   tags?: Record<string, string>;
 }
 
+export interface TopicRuleLookup {
+  /** The rule name of the existing topic rule. */
+  ruleName: string;
+}
+
+export interface TopicRuleBinding {
+  readonly actions?: readonly Action[];
+}
+
 export interface TopicRule extends Resource<
   "AWS.IoT.TopicRule",
   TopicRuleProps,
@@ -70,8 +79,9 @@ export interface TopicRule extends Resource<
     /** The ARN of the rule. */
     ruleArn: string;
   },
-  never,
-  Providers
+  TopicRuleBinding,
+  Providers,
+  TopicRuleLookup
 > {}
 
 /**
@@ -117,6 +127,16 @@ export const TopicRuleProvider = () =>
 
       return TopicRule.Provider.of({
         stables: ["ruleName", "ruleArn"],
+        lookup: Effect.fn(function* ({ ruleName }) {
+          const found = yield* iot.getTopicRule({ ruleName }).pipe(
+            Effect.catchTags({
+              TopicRuleNotFound: () => Effect.undefined,
+              UnauthorizedException: () => Effect.undefined,
+            }),
+          );
+          if (!found?.ruleArn) return undefined;
+          return { ruleName, ruleArn: found.ruleArn };
+        }),
         list: () =>
           iot.listTopicRules.pages({}).pipe(
             Stream.runCollect,
@@ -134,9 +154,12 @@ export const TopicRuleProvider = () =>
         read: Effect.fn(function* ({ id, olds, output }) {
           const { accountId, region } = yield* AWSEnvironment.current;
           const ruleName = output?.ruleName ?? (yield* createName(id, olds ?? {}));
-          const found = yield* iot
-            .getTopicRule({ ruleName })
-            .pipe(Effect.catchTag("TopicRuleNotFound", () => Effect.undefined));
+          const found = yield* iot.getTopicRule({ ruleName }).pipe(
+            Effect.catchTags({
+              TopicRuleNotFound: () => Effect.undefined,
+              UnauthorizedException: () => Effect.undefined,
+            }),
+          );
           if (!found) return undefined;
           const ruleArn = found.ruleArn ?? ruleArnOf(accountId, region, ruleName);
           const attrs = { ruleName, ruleArn };
@@ -150,16 +173,29 @@ export const TopicRuleProvider = () =>
           if (oldName !== newName) return { action: "replace" } as const;
           return undefined;
         }),
-        reconcile: Effect.fn(function* ({ id, news, output, session }) {
+        reconcile: Effect.fn(function* ({ id, news, output, bindings, session }) {
           const { accountId, region } = yield* AWSEnvironment.current;
           const ruleName = output?.ruleName ?? (yield* createName(id, news));
           const ruleArn = ruleArnOf(accountId, region, ruleName);
-          const payload = buildPayload(news);
+          const boundActions = (bindings ?? []).flatMap((b) => b.data.actions ?? []);
+          const seenActions = new Set<string>();
+          const mergedActions: Action[] = [];
+          for (const action of [...news.actions, ...boundActions]) {
+            const key = JSON.stringify(action);
+            if (!seenActions.has(key)) {
+              seenActions.add(key);
+              mergedActions.push(action);
+            }
+          }
+          const payload = buildPayload({ ...news, actions: mergedActions });
 
           // OBSERVE
-          const live = yield* iot
-            .getTopicRule({ ruleName })
-            .pipe(Effect.catchTag("TopicRuleNotFound", () => Effect.undefined));
+          const live = yield* iot.getTopicRule({ ruleName }).pipe(
+            Effect.catchTags({
+              TopicRuleNotFound: () => Effect.undefined,
+              UnauthorizedException: () => Effect.undefined,
+            }),
+          );
 
           // ENSURE / SYNC — createTopicRule for a new rule, replaceTopicRule
           // (a full upsert of the payload) for an existing one.

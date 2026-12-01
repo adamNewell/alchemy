@@ -14,18 +14,64 @@ import * as Lambda from "./Function.ts";
 import { Permission as LambdaPermission } from "./Permission.ts";
 
 /**
- * An IoT rule action delivers the raw SQL `SELECT` payload as the Lambda
- * event — an arbitrary JSON object. We discriminate it from the Records-based
- * AWS events (SQS/S3/SNS/DynamoDB) and from HTTP invocations (function URL /
- * API Gateway / ALB, which carry `requestContext`) so a single function can
- * host an IoT source alongside its HTTP handler.
+ * IoT rule actions pass the SQL `SELECT` result directly as the Lambda event
+ * (an object, or an array/primitive when `rawPayload: true`). Exclude
+ * Records-based AWS events (SQS/S3/SNS/DynamoDB) and HTTP invocations
+ * (`requestContext`) so one function can handle both IoT and HTTP events.
  */
-export const isIoTMessage = (event: any): event is IoTMessage =>
-  event != null &&
-  typeof event === "object" &&
-  !Array.isArray(event) &&
-  !("Records" in event) &&
-  !("requestContext" in event);
+export const isIoTMessage = (event: any, allowNonObject = false): event is IoTMessage => {
+  if (event == null) return false;
+  if (typeof event !== "object") return allowNonObject;
+  if (Array.isArray(event)) return allowNonObject;
+  return !("Records" in event) && !("requestContext" in event);
+};
+
+/**
+ * Injects `'${ruleKey}' AS __alchemy_iot_rule` into a `SELECT ... FROM ...`
+ * query to route messages when multiple rules target one Lambda.
+ * Skips `SELECT VALUE` queries and SQL that already selects `__alchemy_iot_rule`.
+ */
+export const injectRuleTagIntoSql = (
+  sql: string,
+  ruleKey: string,
+): { readonly sql: string; readonly tagged: boolean } => {
+  if (/__alchemy_iot_rule\b/i.test(sql) || /^\s*SELECT\s+VALUE\b/i.test(sql)) {
+    return { sql, tagged: false };
+  }
+  let inSingleQuote = false;
+  let depth = 0;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    if (inSingleQuote) {
+      if (ch === "'") {
+        if (sql[i + 1] === "'") i++;
+        else inSingleQuote = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingleQuote = true;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth === 0 && /\sFROM\s/i.test(sql.slice(i, i + 6))) {
+      const before = sql.slice(0, i).trimEnd();
+      const after = sql.slice(i);
+      return {
+        sql: `${before}, '${ruleKey}' AS __alchemy_iot_rule${after}`,
+        tagged: true,
+      };
+    }
+  }
+  return { sql, tagged: false };
+};
 
 /** @binding */
 export const TopicRuleEventSource = Layer.effect(
@@ -41,6 +87,22 @@ export const TopicRuleEventSource = Layer.effect(
       props: TopicRuleEventSourceProps,
       process: (stream: Stream.Stream<IoTMessage>) => Effect.Effect<void, never, Req>,
     ) {
+      const ruleName = props.existingRule
+        ? undefined
+        : (props.ruleName ?? sanitizeRuleName(`${host.LogicalId}_${topicFilter}`));
+      const ruleKey = props.existingRule ? props.existingRule.LogicalId : ruleName!;
+      const awsIotSqlVersion = props.awsIotSqlVersion ?? "2016-03-23";
+      const prepared = props.existingRule
+        ? { sql: props.sql ?? "", tagged: false }
+        : props.rawPayload
+          ? { sql: props.sql ?? `SELECT * FROM '${topicFilter}'`, tagged: false }
+          : props.sql !== undefined
+            ? injectRuleTagIntoSql(props.sql, ruleKey)
+            : {
+                sql: `SELECT *, '${ruleKey}' AS __alchemy_iot_rule FROM '${topicFilter}'`,
+                tagged: true,
+              };
+
       // Deploy-time: create the IoT topic rule with a Lambda action targeting
       // this function, and grant iot.amazonaws.com permission to invoke it
       // (scoped to the rule ARN). Skipped once running inside the deployed
@@ -49,11 +111,22 @@ export const TopicRuleEventSource = Layer.effect(
         yield* Namespace.push(
           host.LogicalId,
           Effect.gen(function* () {
-            const ruleName = props.ruleName ?? sanitizeRuleName(`${host.LogicalId}_${topicFilter}`);
-            const rule = yield* Rule(`${host.LogicalId}-TopicRule`, {
-              ruleName,
-              sql: props.sql ?? `SELECT * FROM '${topicFilter}'`,
-              awsIotSqlVersion: props.awsIotSqlVersion,
+            if (props.existingRule) {
+              yield* props.existingRule.bind`AWS.Lambda.TopicRuleEventSource(${host})`({
+                actions: [{ lambda: { functionArn: Lambda.qualifiedArnOf(host) } }],
+              });
+              yield* Permission(`AWS.IoT.TopicRuleInvoke(${props.existingRule.LogicalId})`, {
+                action: "lambda:InvokeFunction",
+                functionName: Lambda.qualifiedNameOf(host),
+                principal: "iot.amazonaws.com",
+                sourceArn: props.existingRule.ruleArn,
+              });
+              return;
+            }
+            const rule = yield* Rule(`${host.LogicalId}-TopicRule-${ruleName}`, {
+              ruleName: ruleName!,
+              sql: prepared.sql,
+              awsIotSqlVersion,
               actions: [{ lambda: { functionArn: Lambda.qualifiedArnOf(host) } }],
             });
 
@@ -70,9 +143,27 @@ export const TopicRuleEventSource = Layer.effect(
       yield* host.listen(
         Effect.gen(function* () {
           return (event: any) => {
-            if (isIoTMessage(event)) {
-              return process(Stream.fromArray([event])).pipe(Effect.orDie);
+            if (!isIoTMessage(event, props.rawPayload === true)) return;
+            const ruleTag =
+              event != null &&
+              typeof event === "object" &&
+              !Array.isArray(event) &&
+              typeof event.__alchemy_iot_rule === "string"
+                ? event.__alchemy_iot_rule
+                : undefined;
+            if (!props.existingRule && prepared.tagged) {
+              if (ruleTag !== ruleKey) return;
+            } else if (ruleTag !== undefined && ruleTag !== ruleKey) {
+              return;
             }
+            const cleanEvent =
+              ruleTag !== undefined
+                ? Object.fromEntries(
+                    Object.entries(event).filter(([k]) => k !== "__alchemy_iot_rule"),
+                  )
+                : event;
+            if (props.match !== undefined && !props.match(cleanEvent)) return;
+            return process(Stream.fromArray([cleanEvent])).pipe(Effect.orDie);
           };
         }),
       );
